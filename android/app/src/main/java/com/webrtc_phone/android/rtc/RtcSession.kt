@@ -81,7 +81,9 @@ class RtcSession(
     private val _stats = MutableStateFlow(StreamStats())
     val stats: StateFlow<StreamStats> = _stats.asStateFlow()
 
-    private val _deviceInfo = MutableStateFlow<DeviceInfo?>(null)
+    private var requestedCodec = "h264"
+    private var explicitSessionClose = false
+    private val _deviceInfo = MutableStateFlow<DeviceInfo?>(target.initialDeviceInfo)
     val deviceInfo: StateFlow<DeviceInfo?> = _deviceInfo.asStateFlow()
 
     private val _remoteClipboard = MutableSharedFlow<String>(extraBufferCapacity = 4, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -101,6 +103,21 @@ class RtcSession(
     private var fileChannel: SafeChannel? = null
     private var adbChannel: SafeChannel? = null
     private val agentChannels = mutableListOf<SafeChannel>()
+
+    val windowApps = MutableStateFlow<Map<String, String>>(emptyMap())
+    val windowIcons = MutableStateFlow<Map<String, String>>(emptyMap())
+    val windowNotice = MutableStateFlow("")
+    val cameraControls = MutableStateFlow(false)
+
+    fun windowCommand(command: org.json.JSONObject): Boolean =
+        target.mode is StreamMode.SecondaryDisplay && !target.viewOnly &&
+            inputChannel?.send(command.put("type", "app_window").toString()) == true
+
+    fun cameraCommand(action: String) {
+        if (target.isCamera && cameraControls.value && !target.viewOnly) {
+            inputChannel?.send(org.json.JSONObject().put("type", "camera_control").put("camera_action", action).toString())
+        }
+    }
 
     val input = InputProtocol(
         sender = { text -> inputChannel?.send(text) ?: false },
@@ -214,6 +231,9 @@ class RtcSession(
         timeoutTask?.cancel(false)
         interruptTask?.cancel(false)
         firstFrameTask?.cancel(false)
+        if (explicitSessionClose) {
+            signaling?.send(SignalingProtocol.forward(target.deviceId, org.json.JSONObject().put("type", "close-video-session")))
+        }
         signaling?.close()
         signaling = null
         renderer = null
@@ -243,7 +263,12 @@ class RtcSession(
         when (msg) {
             is SignalingMessage.Config -> {
                 createPeerConnection(msg)
-                signaling?.send(SignalingProtocol.requestOffer(target.deviceId, ScrcpyOptions.build(target), projectionResumeKey))
+                val preference = target.settings.videoCodec
+                requestedCodec = if (preference.wireName == "h264") "h264" else {
+                    val receiver = engine.factory().getRtpReceiverCapabilities(MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO)
+                    preference.resolve(_deviceInfo.value?.videoCodecs, receiver.codecs.map { it.mimeType })
+                }
+                requestVideoOffer()
                 _phase.value = ConnectionPhase.WaitingOffer
             }
             is SignalingMessage.DeviceInfo -> {
@@ -275,18 +300,48 @@ class RtcSession(
                     fail(message, retryable = false)
                 }
             }
-            is SignalingMessage.Offer -> onRemoteOffer(msg.sdp)
+            is SignalingMessage.Offer -> {
+                explicitSessionClose = msg.videoCodec.isNotEmpty()
+                if (target.mode == StreamMode.SecondaryDisplay) {
+                    if (msg.apps == null || !msg.desktop) {
+                        fail("设备或信令不支持此虚拟显示", retryable = false)
+                        return
+                    }
+                    windowApps.value = msg.apps
+                    windowNotice.value = if (msg.locked) "设备已锁屏，若无法操作请先解锁" else ""
+                }
+                cameraControls.value = msg.cameraControls
+                onRemoteOffer(msg.sdp)
+            }
             is SignalingMessage.Answer -> pc?.setRemoteDescription(
                 sdpObserver("setRemoteAnswer") { post { onRemoteSet() } },
                 SessionDescription(SessionDescription.Type.ANSWER, msg.sdp)
             )
             is SignalingMessage.Candidate -> addRemoteCandidate(msg.candidate)
             is SignalingMessage.Error -> {
+                if (_phase.value == ConnectionPhase.WaitingOffer && requestedCodec != "h264" &&
+                    msg.code == "SCRCPY_ERROR" && msg.message == "Device has no $requestedCodec encoder") {
+                    requestedCodec = "h264"
+                    requestVideoOffer()
+                    return
+                }
                 val text = if (msg.code == "SHARE_IN_USE") "该分享正被其他访客使用，单个分享同时仅允许一人在线" else msg.message
                 fail(text, retryable = msg.code != "SHARE_IN_USE")
             }
             else -> Unit
         }
+    }
+
+    private fun requestVideoOffer() {
+        val options = ScrcpyOptions.build(target).put("video_codec", requestedCodec)
+        if (requestedCodec != "h264") options.put("video_codec_options", "")
+        val window = if (target.mode == StreamMode.SecondaryDisplay) {
+            val metrics = context.resources.displayMetrics
+            org.json.JSONObject().put("width", metrics.widthPixels.coerceIn(128, 4096))
+                .put("height", metrics.heightPixels.coerceIn(128, 4096))
+                .put("secondary_display", true).put("icons", true)
+        } else null
+        signaling?.send(SignalingProtocol.requestOffer(target.deviceId, options, projectionResumeKey, window))
     }
 
     private fun createPeerConnection(cfg: SignalingMessage.Config) {
@@ -434,7 +489,7 @@ class RtcSession(
         }
         // 连通但迟迟没有画面：通常是设备端采集失败（摄像头被占用/HAL 异常、编码器启动失败），
         // 给出明确提示而不是无限转圈
-        if (firstFrameTask == null && !_firstFrame.value) {
+        if (target.mode !is StreamMode.SecondaryDisplay && firstFrameTask == null && !_firstFrame.value) {
             firstFrameTask = executor.schedule({
                 if (!closed && !_firstFrame.value) {
                     fail(
@@ -472,6 +527,18 @@ class RtcSession(
             "input-channel" -> {
                 inputChannel = ch
                 ch.observe(object : SafeChannel.Listener {
+                    override fun onMessage(data: ByteArray, binary: Boolean) {
+                        if (binary || target.mode !is StreamMode.SecondaryDisplay) return
+                        val reply = runCatching { org.json.JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
+                        when (reply.optString("type")) {
+                            "window_app_icon" -> {
+                                val pkg = reply.optString("package")
+                                val png = reply.optString("png")
+                                if (pkg in windowApps.value && png.length in 1..16384) windowIcons.value += pkg to png
+                            }
+                            "app_window_error" -> windowNotice.value = reply.optString("message")
+                        }
+                    }
                     override fun onState(state: DataChannel.State) {
                         _inputReady.value = state == DataChannel.State.OPEN
                     }

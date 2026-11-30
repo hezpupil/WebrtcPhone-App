@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.FlipCameraAndroid
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Menu
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -59,15 +60,16 @@ import com.webrtc_phone.android.rtc.CameraParams
 import com.webrtc_phone.android.rtc.channel.Keys
 import com.webrtc_phone.android.ui.home.CameraResolutions
 import com.webrtc_phone.android.ui.home.lensOptions
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlin.math.roundToInt
 
-/** 虚拟导航键：多任务 / 主页 / 返回（长按主页 = 语音助手，长按返回 = 菜单）。返回键在右侧（用户习惯） */
+/** 虚拟导航键：返回 / 主页 / 多任务（长按主页 = 语音助手，长按返回 = 菜单） */
 @Composable
 fun NavKeys(vm: StreamViewModel, vertical: Boolean) {
     val items = listOf(
-        Triple(Icons.Filled.Menu, "多任务", Keys.APP_SWITCH),
-        Triple(Icons.Filled.Circle, "主页", Keys.HOME),
         Triple(Icons.AutoMirrored.Filled.ArrowBack, "返回", Keys.BACK),
+        Triple(Icons.Filled.Circle, "主页", Keys.HOME),
+        Triple(Icons.Filled.Menu, "多任务", Keys.APP_SWITCH),
     )
     val content: @Composable (Modifier) -> Unit = { m ->
         items.forEach { (icon, label, key) ->
@@ -155,15 +157,28 @@ fun CameraBar(
     onExit: () -> Unit,
 ) {
     val p = vm.cameraParams ?: return
+    val session by vm.session.collectAsStateWithLifecycle()
+    val controls = session?.cameraControls?.collectAsStateWithLifecycle()?.value == true
+    val ready = session?.inputReady?.collectAsStateWithLifecycle()?.value == true
+    val canControl = controls && ready && !vm.target.viewOnly
     val lenses = remember(device) { device?.let { lensOptions(it) } ?: lensOptions(fakeDevice()) }
     val chip = FilterChipDefaults.filterChipColors(
         labelColor = Color.White, selectedContainerColor = Color.White, selectedLabelColor = Color.Black,
     )
     Column(Modifier.fillMaxWidth().background(Color.Black.copy(alpha = 0.85f)).padding(vertical = 6.dp)) {
         Row(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            session?.let { rtc ->
+                if (canControl) {
+                    val active = lenses.firstOrNull { it.lens.id == p.cameraId && kotlin.math.abs(it.lens.zoom - p.zoom) < 0.01 }
+                    if (active?.lens?.torch == true) {
+                        FilterChip(false, { rtc.cameraCommand("torch_on") }, label = { Text("开补光") }, colors = chip)
+                        FilterChip(false, { rtc.cameraCommand("torch_off") }, label = { Text("关补光") }, colors = chip)
+                    }
+                }
+            }
             lenses.forEach { o ->
                 val sel = if (o.lens.facing != p.facing) false
-                    else if (o.lens.facing == "back") kotlin.math.abs(o.lens.zoom - p.zoom) < 0.15
+                    else if (o.lens.facing == "back") o.lens.id == p.cameraId && kotlin.math.abs(o.lens.zoom - p.zoom) < 0.01
                     else o.lens.id == p.cameraId || p.cameraId.isBlank()
                 FilterChip(
                     selected = sel,
@@ -197,10 +212,12 @@ fun CameraBar(
             BarIcon(Icons.Filled.Flip, "镜像") { vm.mirrored = !vm.mirrored }
             BarIcon(Icons.Filled.CameraAlt, "抓拍", big = true, onClick = onSnapshot)
             BarIcon(Icons.Filled.FlipCameraAndroid, "翻转") {
-                val front = p.facing == "front"
-                vm.toast(if (front) "正在切换至后置主摄…" else "正在切换至前置自拍…")
-                vm.switchCamera(p.copy(facing = if (front) "back" else "front", cameraId = if (front) "0" else "1", zoom = 1.0))
+                val facing = if (p.facing == "front") "back" else "front"
+                val next = lenses.filter { it.lens.facing == facing }.minByOrNull { kotlin.math.abs(it.lens.zoom - 1.0) }
+                if (next == null) vm.toast("设备未上报可切换镜头")
+                else vm.switchCamera(p.copy(facing = facing, cameraId = next.lens.id, zoom = next.lens.zoom))
             }
+            BarIcon(Icons.Filled.PhoneAndroid, "切回屏幕") { vm.switchToScreen() }
             BarIcon(Icons.Filled.Close, "退出", onClick = onExit)
         }
         if (vm.cameraZoom > 1.01f) Text(

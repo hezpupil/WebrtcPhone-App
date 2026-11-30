@@ -164,6 +164,13 @@ class ParsersTest {
 }
 
 class ProtocolTest {
+    @Test fun preferredCodecRequiresCompatibleSenderAndReceiver() {
+        val preference = com.webrtc_phone.android.data.settings.VideoCodecPreference.H265
+        assertEquals("h265", preference.resolve(listOf("h264", "h265"), listOf("video/H265")))
+        assertEquals("h264", preference.resolve(listOf("h264"), listOf("video/H265")))
+        assertEquals("h264", preference.resolve(listOf("h265"), listOf("video/H264")))
+    }
+
     private val sent = mutableListOf<String>()
     private var viewOnly = false
     private val input = InputProtocol({ sent += it; true }, { viewOnly }, clock = { 42L })
@@ -207,6 +214,19 @@ class ProtocolTest {
         assertTrue(SignalingProtocol.parse("""{"type":"pong"}""") is SignalingMessage.Pong)
         val err = SignalingProtocol.parse("""{"message_type":"error","code":"SHARE_IN_USE","error":"x"}""") as SignalingMessage.Error
         assertEquals("SHARE_IN_USE", err.code)
+    }
+
+    @Test fun virtualDisplayNegotiation() {
+        val win = org.json.JSONObject().put("width", 640).put("height", 960).put("secondary_display", true)
+        val request = org.json.JSONObject(SignalingProtocol.requestOffer("test", org.json.JSONObject(), window = win)).getJSONObject("payload")
+        assertTrue(request.getJSONObject("app_window").getBoolean("secondary_display"))
+        assertFalse(request.getJSONObject("scrcpy_options").has("app_window"))
+        val offer = SignalingProtocol.parse("""{"type":"offer","sdp":"s","camera_controls":true,"secondary_display":true,"window_device_locked":true,"window_apps":[{"package":"com.settings","name":"设置"}]}""") as SignalingMessage.Offer
+        assertEquals(mapOf("com.settings" to "设置"), offer.apps)
+        assertTrue(offer.desktop && offer.locked && offer.cameraControls)
+        val legacy = SignalingProtocol.parse("""{"type":"offer","sdp":"s"}""") as SignalingMessage.Offer
+        assertNull(legacy.apps)
+        assertFalse(legacy.desktop || legacy.cameraControls)
     }
 
     @Test fun scrcpyOptions() {
@@ -354,6 +374,18 @@ class WsProtocolTest {
         assertTrue(nalu.contentEquals(p.nalu))
     }
 
+    @Test fun hevcUsesDistinctMagicAndExplicitOptIn() {
+        val nalu = byteArrayOf(0, 0, 0, 1, 0x40)
+        val frame = buildPrev("d", true, 1234, nalu)
+        "HEVC".toByteArray().copyInto(frame)
+        val parsed = WsProtocol.parsePrev(frame)!!
+        assertTrue(parsed.hevc)
+        assertTrue(parsed.isKey)
+        assertTrue(nalu.contentEquals(parsed.nalu))
+        assertEquals("h265", JSONObject(WsProtocol.startPreview("d", 60, 1080, 4000000, true, true)).getString("video_codec"))
+        assertFalse(JSONObject(WsProtocol.startPreview("d", 60, 1080, 4000000, true)).has("video_codec"))
+    }
+
     @Test fun parsePrevRejectsShortOrWrongMagic() {
         assertNull(WsProtocol.parsePrev(ByteArray(10)))
         // 正确长度但 magic 是 AUDO
@@ -392,6 +424,16 @@ class WsProtocolTest {
         assertEquals("dev-7", o.getJSONArray("target_device_ids").getString(0))
         assertEquals("touch", o.getJSONObject("event").getString("type"))
         assertEquals(10, o.getJSONObject("event").getInt("x"))
+    }
+
+    @Test fun matchesLongTruncatedDeviceId() {
+        val longId = "AOSP_on_Cheetah-78e17f16-0321-4806-a7cb-1c3b2973c5a8"
+        val frame = buildPrev(longId, isKey = true, ptsUs = 100L, nalu = byteArrayOf(0, 0, 0, 1, 0x65))
+        val parsed = WsProtocol.parsePrev(frame)!!
+        assertEquals(32, parsed.deviceId.toByteArray(Charsets.UTF_8).size)
+        assertTrue(WsProtocol.matchesDeviceId(parsed.deviceId, longId))
+        assertFalse(WsProtocol.matchesDeviceId(parsed.deviceId, "other-device-id"))
+        assertFalse(WsProtocol.matchesDeviceId("dev-01", "dev-01-extra"))
     }
 }
 
@@ -448,5 +490,34 @@ class AdminLeaseAndUsersTest {
         assertEquals(listOf(dev2, dev3), st.idleDevices)
         assertEquals(1, st.activeLeasesByUser["user1"]?.size)
         assertEquals(2, st.allLeasesByUser["user1"]?.size)
+    }
+}
+
+class StandaloneProjectionServerTest {
+    @Test fun webSocketAcceptMatchesRfc6455Vector() {
+        assertEquals(
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+            com.webrtc_phone.android.host.StandaloneProjectionServer.computeWebSocketAccept("dGhlIHNhbXBsZSBub25jZQ==")
+        )
+    }
+
+    @Test fun extractsBearerAndQueryTokens() {
+        val srv = com.webrtc_phone.android.host.StandaloneProjectionServer
+        assertEquals("abc123", srv.extractToken("Bearer abc123", ""))
+        assertEquals("tok+1", srv.extractToken(null, "foo=1&token=tok%2B1&bar=2"))
+        assertNull(srv.extractToken(null, "foo=1"))
+        assertTrue(srv.constantTimeEquals("secret", "secret"))
+        assertFalse(srv.constantTimeEquals("secret", "secreX"))
+    }
+
+    @Test fun parsesIceServersToClientJson() {
+        val arr = com.webrtc_phone.android.host.StandaloneProjectionServer.parseIceServersJson(
+            "turn:u1:p1@1.2.3.4:3478?transport=udp,stun:1.2.3.4:3478"
+        )
+        assertEquals(2, arr.length())
+        assertEquals("turn:1.2.3.4:3478?transport=udp", arr.getJSONObject(0).getJSONArray("urls").getString(0))
+        assertEquals("u1", arr.getJSONObject(0).getString("username"))
+        assertEquals("p1", arr.getJSONObject(0).getString("credential"))
+        assertEquals("stun:1.2.3.4:3478", arr.getJSONObject(1).getJSONArray("urls").getString(0))
     }
 }

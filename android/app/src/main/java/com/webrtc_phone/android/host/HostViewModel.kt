@@ -16,6 +16,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 
 enum class HostStatus {
@@ -23,6 +24,12 @@ enum class HostStatus {
     STARTING,
     RUNNING
 }
+
+data class DirectEndpointInfo(
+    val label: String,
+    val address: String,
+    val isIpv6: Boolean = false,
+)
 
 data class HostUiState(
     val status: HostStatus = HostStatus.STOPPED,
@@ -36,6 +43,7 @@ data class HostUiState(
     val deviceModel: String = "${Build.MANUFACTURER} ${Build.MODEL}",
     val androidVersion: String = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
     val localIp: String = "127.0.0.1",
+    val directEndpoints: List<DirectEndpointInfo> = emptyList(),
     val isBusy: Boolean = false,
     val errorMessage: String? = null,
     val toastMessage: String? = null
@@ -43,11 +51,14 @@ data class HostUiState(
 
 class HostViewModel(app: Application) : AndroidViewModel(app) {
 
+    private val initialPrefs = HostConfig.load(app)
+
     private val _state = MutableStateFlow(
         HostUiState(
             hasAssets = AgentController.hasAssets(app),
-            prefs = HostConfig.load(app),
-            localIp = getLocalIpAddress()
+            prefs = initialPrefs,
+            localIp = getLocalIpAddress(),
+            directEndpoints = listDirectEndpoints(initialPrefs.standalonePort),
         )
     )
     val state: StateFlow<HostUiState> = _state.asStateFlow()
@@ -78,6 +89,7 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
         val app = getApplication<Application>()
         if (_state.value.prefs.runMode == RunMode.PROJECTION) {
             val projection = ProjectionStandbyService.state.value
+            val localIp = getLocalIpAddress()
             _state.update {
                 if (it.prefs.runMode != RunMode.PROJECTION) it else it.copy(
                     status = when {
@@ -87,7 +99,12 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
                     },
                     serviceRunning = projection.active,
                     agentPid = "",
-                    logs = projection.message.ifBlank { "开启在线待协助后，可从管理台发起请求" }
+                    localIp = localIp,
+                    directEndpoints = listDirectEndpoints(it.prefs.standalonePort),
+                    logs = projection.message.ifBlank {
+                        if (it.prefs.standalone) "开启单机录屏待命后，可由另一台手机或浏览器直接访问"
+                        else "开启在线待协助后，可从管理台发起请求"
+                    }
                 )
             }
             return
@@ -118,7 +135,8 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
                 rootStatus = root,
                 shizukuStatus = shizuku,
                 hasAssets = hasAssets,
-                localIp = getLocalIpAddress()
+                localIp = getLocalIpAddress(),
+                directEndpoints = listDirectEndpoints(it.prefs.standalonePort),
             )
         }
     }
@@ -133,9 +151,18 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
         if (AgentHostService.isServiceRunning || ProjectionStandbyService.state.value.active || _state.value.isBusy) return
         val previous = _state.value.prefs
         val requested = transform(previous)
-        val updated = requested.copy(autoStart = requested.autoStart && requested.runMode == RunMode.ROOT)
+        val updated = requested.copy(
+            autoStart = requested.autoStart && requested.runMode == RunMode.ROOT,
+        )
         HostConfig.save(getApplication(), updated)
-        _state.update { it.copy(prefs = updated) }
+        _state.update {
+            it.copy(
+                prefs = updated,
+                directEndpoints = if (updated.standalonePort != previous.standalonePort || updated.standalone != previous.standalone) {
+                    listDirectEndpoints(updated.standalonePort)
+                } else it.directEndpoints,
+            )
+        }
         if (updated.runMode != previous.runMode) refreshState()
     }
 
@@ -161,7 +188,13 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
 
     fun startProjectionStandby() {
         if (_state.value.isBusy || AgentHostService.isServiceRunning || ProjectionStandbyService.state.value.active) return
-        if (ServerEndpoint.parse(_state.value.prefs.signalingUrl) == null) {
+        val prefs = _state.value.prefs
+        if (prefs.standalone) {
+            if (prefs.standalonePort !in 1024..65535) {
+                _state.update { it.copy(errorMessage = "直连监听端口需在 1024 ~ 65535 之间") }
+                return
+            }
+        } else if (ServerEndpoint.parse(prefs.signalingUrl) == null) {
             _state.update { it.copy(errorMessage = "请填写有效的信令服务器地址") }
             return
         }
@@ -187,7 +220,12 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
 
-            if (currentPrefs.signalingUrl.isBlank()) {
+            if (currentPrefs.standalone) {
+                if (currentPrefs.standalonePort !in 1024..65535) {
+                    _state.update { it.copy(isBusy = false, errorMessage = "直连监听端口需在 1024 ~ 65535 之间") }
+                    return@launch
+                }
+            } else if (currentPrefs.signalingUrl.isBlank()) {
                 _state.update { it.copy(isBusy = false, errorMessage = "请填写外部信令服务器地址") }
                 return@launch
             }
@@ -278,6 +316,51 @@ class HostViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearError() {
         _state.update { it.copy(errorMessage = null) }
+    }
+
+    private fun listDirectEndpoints(port: Int): List<DirectEndpointInfo> {
+        val validPort = port.takeIf { it in 1024..65535 } ?: HostConfig.DEFAULT_STANDALONE_PORT
+        val v4List = mutableListOf<Pair<Int, DirectEndpointInfo>>()
+        val v6List = mutableListOf<Pair<Int, DirectEndpointInfo>>()
+        runCatching {
+            val en = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (en.hasMoreElements()) {
+                val intf = en.nextElement()
+                if (!intf.isUp || intf.isLoopback) continue
+                val name = intf.name.orEmpty().lowercase()
+                val (priority, label) = when {
+                    name.startsWith("wlan") -> 1 to "Wi-Fi 局域网"
+                    name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("rndis") -> 2 to "个人热点 / USB"
+                    name.startsWith("eth") -> 3 to "有线网络"
+                    name.startsWith("tun") || name.startsWith("tap") || name.startsWith("wg") || name.startsWith("tailscale") -> 4 to "虚拟专网 ($name)"
+                    name.startsWith("rmnet") || name.startsWith("ccmni") -> 6 to "蜂窝移动网络"
+                    else -> 5 to "网卡 ($name)"
+                }
+                val addrs = intf.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr.isLoopbackAddress) continue
+                    when (addr) {
+                        is Inet4Address -> {
+                            val ip = addr.hostAddress ?: continue
+                            if (ip.isNotBlank()) {
+                                v4List.add(priority to DirectEndpointInfo(label, "$ip:$validPort", isIpv6 = false))
+                            }
+                        }
+                        is Inet6Address -> {
+                            if (addr.isLinkLocalAddress || addr.isMulticastAddress || addr.isSiteLocalAddress) continue
+                            val raw = (addr.hostAddress ?: continue).substringBefore('%')
+                            if (raw.isNotBlank()) {
+                                v6List.add(priority to DirectEndpointInfo("$label IPv6", "[$raw]:$validPort", isIpv6 = true))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val sortedV4 = v4List.sortedBy { it.first }.map { it.second }
+        val sortedV6 = v6List.sortedBy { it.first }.map { it.second }
+        return (sortedV4 + sortedV6).distinctBy { it.address }
     }
 
     private fun getLocalIpAddress(): String {
