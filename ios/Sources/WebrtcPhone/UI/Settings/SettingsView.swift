@@ -322,7 +322,8 @@ struct CertificatesView: View {
 
 /// 关于（对齐 Android AboutScreen）
 struct AboutView: View {
-    private let version = "0.4.5"
+    /// 版本号取自 Bundle（MARKETING_VERSION），与 project.yml 单一来源
+    private let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.4.6"
 
     var body: some View {
         ScrollView {

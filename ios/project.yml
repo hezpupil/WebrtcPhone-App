@@ -12,8 +12,8 @@ packages:
 settings:
   base:
     PRODUCT_BUNDLE_IDENTIFIER: com.webrtcphone.ios
-    MARKETING_VERSION: "0.4.5"
-    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: "0.4.6"
+    CURRENT_PROJECT_VERSION: 2
     SWIFT_VERSION: "5.10"
     SWIFT_OBJC_BRIDGING_HEADER: Sources/WebrtcPhone/RTC/BridgingHeader.h
     IPHONEOS_DEPLOYMENT_TARGET: "16.0"
