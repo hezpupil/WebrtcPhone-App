@@ -129,9 +129,10 @@ final class WsStreamSession: ObservableObject {
                 switch message {
                 case .data(let data):
                     if let frame = WsProtocol.parsePrev(data) {
-                        if !frame.deviceId.isEmpty && frame.deviceId != self.target.deviceId { return }
-                        self.byteCount += Int64(frame.nalu.count)
-                        self.feed(frame.nalu, isKey: frame.isKey)
+                        if WsProtocol.matchesDeviceId(frame.deviceId, self.target.deviceId) {
+                            self.byteCount += Int64(frame.nalu.count)
+                            self.feed(frame.nalu, isKey: frame.isKey)
+                        }
                     }
                 case .string:
                     break

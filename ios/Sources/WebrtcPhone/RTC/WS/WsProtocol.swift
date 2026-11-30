@@ -38,6 +38,17 @@ enum WsProtocol {
         return PrevFrame(deviceId: deviceId, isKey: isKey, ptsUs: pts, nalu: nalu)
     }
 
+    /// PREV 头仅预留 32 字节存放 device_id；设备 ID（型号+UUID）超 32 字节时，
+    /// 服务端按 UTF-8 截断写入。对齐官方 WsProtocol.matchesDeviceId 的匹配规则。
+    static func matchesDeviceId(_ frameDeviceId: String, _ targetDeviceId: String) -> Bool {
+        if frameDeviceId.isEmpty || targetDeviceId.isEmpty { return true }
+        if frameDeviceId == targetDeviceId { return true }
+        let targetBytes = Array(targetDeviceId.utf8)
+        guard targetBytes.count > deviceIdLen else { return false }
+        let truncated = String(decoding: targetBytes.prefix(deviceIdLen), as: UTF8.self)
+        return frameDeviceId == truncated
+    }
+
     static func startPreview(deviceId: String, fps: Int, maxSize: Int,
                              bitrateBps: Int, stayAwake: Bool) -> String {
         var o: [String: Any] = [
