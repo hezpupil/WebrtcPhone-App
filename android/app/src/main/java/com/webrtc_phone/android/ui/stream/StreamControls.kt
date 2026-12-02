@@ -66,10 +66,11 @@ import kotlin.math.roundToInt
 /** 虚拟导航键：返回 / 主页 / 多任务（长按主页 = 语音助手，长按返回 = 菜单） */
 @Composable
 fun NavKeys(vm: StreamViewModel, vertical: Boolean) {
+    // 顺序：多任务 / 主页 / 返回 —— 用户习惯返回在右（官方为返回在左，同步升级时勿还原）
     val items = listOf(
-        Triple(Icons.AutoMirrored.Filled.ArrowBack, "返回", Keys.BACK),
-        Triple(Icons.Filled.Circle, "主页", Keys.HOME),
         Triple(Icons.Filled.Menu, "多任务", Keys.APP_SWITCH),
+        Triple(Icons.Filled.Circle, "主页", Keys.HOME),
+        Triple(Icons.AutoMirrored.Filled.ArrowBack, "返回", Keys.BACK),
     )
     val content: @Composable (Modifier) -> Unit = { m ->
         items.forEach { (icon, label, key) ->
