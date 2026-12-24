@@ -272,8 +272,12 @@ extension RtcSession: SignalingClient.Listener {
         case .config(let servers):
             trail("sig:config ice=\(servers.count)")
             createPeerConnection(servers)
+            // 设备能力协商（对齐 Android v0.4.8 restrict）：按 deviceInfo.settingsKeys
+            // 收敛 scrcpy_options，未知键不发（老 agent 可能解析失败）；deviceInfo 未到时不限制
+            var options = ScrcpyOptions.build(target)
+            ScrcpyOptions.restrict(&options, settingsKeys: deviceInfoSubject.value?.settingsKeys)
             signaling?.send(SignalingProtocol.requestOffer(target.deviceId,
-                                                            options: ScrcpyOptions.build(target),
+                                                            options: options,
                                                             resumeKey: projectionResumeKey))
             phaseSubject.send(.waitingOffer)
         case .deviceInfo(let raw):

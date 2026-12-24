@@ -99,6 +99,10 @@ enum Parsers {
         info.memTotalMb = int64(o, "mem_total_mb")
         info.isEmulator = bool(o, "is_emulator")
         info.agentVersion = str(o, "agent_version", str(o, "app_version"))
+        if let arr = o["settings_keys"] as? [Any] {
+            let keys = arr.compactMap { $0 as? String }
+            info.settingsKeys = keys.isEmpty ? nil : Set(keys)
+        }
         info.cameraSupport = bool(o, "camera_support")
         info.projectionOnDemand = bool(o, "projection_on_demand")
         info.cameras = objects(o["cameras"]).map { c in

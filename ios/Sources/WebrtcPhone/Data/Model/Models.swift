@@ -58,6 +58,8 @@ struct DeviceInfo: Codable, Equatable {
     var memTotalMb: Int64 = 0
     var isEmulator = false
     var agentVersion = ""
+    /// 设备支持的 scrcpy_options 键集合（agent 能力协商，v0.4.8 服务端下发；nil = 未上报/不限）
+    var settingsKeys: Set<String>? = nil
     var cameraSupport = false
     var cameras: [CameraLens] = []
     var displays: [DisplayInfo] = []

@@ -42,4 +42,20 @@ enum ScrcpyOptions {
         }
         return o
     }
+
+    /// 按设备上报的 settingsKeys 收敛 scrcpy_options（对齐 Android ScrcpyOptions.restrict，v0.4.8）：
+    /// 老版 agent 对未知键可能解析失败；keys 为 nil（未上报/老设备）时不做任何限制。
+    static func restrict(_ o: inout [String: Any], settingsKeys keys: Set<String>?) {
+        guard let keys else { return }
+        let source = (o["audio_source"] as? String) ?? "output"
+        if !keys.contains("audio") || (!keys.contains("audio_source") && source != "output") {
+            o["audio"] = false
+        }
+        for key in ["bwe", "min_bitrate", "max_bitrate", "power_off", "stay_awake",
+                    "video_codec_options", "snapshot_interval", "audio_dup",
+                    "audio_source", "audio_gain", "audio_low_latency", "video_codec"] {
+            if !keys.contains(key) { o.removeValue(forKey: key) }
+        }
+        if !keys.contains("video_codec") { o.removeValue(forKey: "video_codec_options") }
+    }
 }
