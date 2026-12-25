@@ -52,9 +52,6 @@ targets:
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/Frameworks"
-    info:
-      path: Resources/Info.plist
-      properties: {}
 
   WebrtcPhoneTests:
     type: bundle.unit-test
